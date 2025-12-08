@@ -1,7 +1,9 @@
 import sys
 import time
 import traceback
+import uuid
 from pathlib import Path
+from typing import List, Dict, Any, Optional
 
 from flask import Flask, request, jsonify
 import numpy as np
@@ -63,6 +65,29 @@ def initialize_app():
             return False
 
 
+def get_normativa_answer() -> Dict[str, Any]:
+    """Genera la respuesta de normativa (ejemplo)"""
+    return {
+        "text": "Puedes retractarte dentro de 10 días corridos desde la notificación del resultado. Debes presentar un escrito formal en la secretaría académica adjuntando la documentación correspondiente.",
+        "citations": [
+            {
+                "doc": "Reglamento Académico",
+                "page": "12",
+                "url": "https://universidad.edu/reglamento-academico.pdf"
+            },
+            {
+                "doc": "Calendario Académico 2025",
+                "section": "4.2",
+                "url": "https://universidad.edu/calendario-2025.pdf"
+            }
+        ]
+    }
+
+
+
+
+
+
 @app.route('/', methods=['GET'])
 def index():
     logger.debug("Solicitud GET /")
@@ -98,58 +123,76 @@ def healthz():
 def verify():
     logger.info("Solicitud POST /verify recibida")
     
+    # Generar ID único para la solicitud
+    request_id = str(uuid.uuid4())[:12]
+    
     if not model_loader.is_ready():
-        logger.error("Solicitud /verify rechazada: recursos no cargados")
+        logger.error(f"Solicitud {request_id} /verify rechazada: recursos no cargados")
         return jsonify({
             'error': 'Model not loaded',
-            'message': 'Por favor reinicia la API'
+            'message': 'Por favor reinicia la API',
+            'request_id': request_id
         }), 503
     
     if 'image' not in request.files:
-        logger.warning("Solicitud /verify sin archivo 'image'")
-        return jsonify({'error': 'No image provided'}), 400
+        logger.warning(f"Solicitud {request_id} sin archivo 'image'")
+        return jsonify({
+            'error': 'No image provided',
+            'request_id': request_id
+        }), 400
     
     file = request.files['image']
     
     if not file.filename:
-        logger.warning("Solicitud /verify con archivo sin nombre")
-        return jsonify({'error': 'No filename provided'}), 400
+        logger.warning(f"Solicitud {request_id} con archivo sin nombre")
+        return jsonify({
+            'error': 'No filename provided',
+            'request_id': request_id
+        }), 400
     
     if '.' not in file.filename:
-        logger.warning(f"Archivo sin extensión: {file.filename}")
-        return jsonify({'error': 'File has no extension'}), 400
+        logger.warning(f"Solicitud {request_id}: archivo sin extensión: {file.filename}")
+        return jsonify({
+            'error': 'File has no extension',
+            'request_id': request_id
+        }), 400
     
     file_ext = file.filename.rsplit('.', 1)[1].lower()
     if file_ext not in ALLOWED_EXTENSIONS:
-        logger.warning(f"Extensión no permitida: {file_ext}")
+        logger.warning(f"Solicitud {request_id}: extensión no permitida: {file_ext}")
         return jsonify({
-            'error': f'Only {list(ALLOWED_EXTENSIONS)} allowed'
+            'error': f'Only {list(ALLOWED_EXTENSIONS)} allowed',
+            'request_id': request_id
         }), 400
     
     start_time = time.time()
     
     try:
         img_bytes = file.read()
-        logger.debug(f"Imagen recibida: {len(img_bytes)} bytes")
+        logger.debug(f"Solicitud {request_id}: imagen recibida: {len(img_bytes)} bytes")
         
         if len(img_bytes) > MAX_SIZE_MB * 1024 * 1024:
-            logger.warning(f"Imagen demasiado grande: {len(img_bytes)} bytes")
+            logger.warning(f"Solicitud {request_id}: imagen demasiado grande: {len(img_bytes)} bytes")
             return jsonify({
-                'error': f'Image too large (max {MAX_SIZE_MB}MB)'
+                'error': f'Image too large (max {MAX_SIZE_MB}MB)',
+                'request_id': request_id
             }), 400
         
         nparr = np.frombuffer(img_bytes, np.uint8)
         img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
         
         if img is None:
-            logger.warning("Error al decodificar imagen")
-            return jsonify({'error': 'Invalid image format'}), 400
+            logger.warning(f"Solicitud {request_id}: error al decodificar imagen")
+            return jsonify({
+                'error': 'Invalid image format',
+                'request_id': request_id
+            }), 400
         
-        logger.debug(f"Imagen decodificada: {img.shape}")
+        logger.debug(f"Solicitud {request_id}: imagen decodificada: {img.shape}")
         
         # Extraer embedding facial
         try:
-            logger.debug(f"Extrayendo embedding con modelo: {FACENET_MODEL}")
+            logger.debug(f"Solicitud {request_id}: extrayendo embedding con modelo: {FACENET_MODEL}")
             embeddings_objs = DeepFace.represent(
                 img_path=img,
                 model_name=FACENET_MODEL,
@@ -157,54 +200,75 @@ def verify():
             )
             
             if not embeddings_objs:
-                logger.warning("No se detectó rostro en la imagen")
+                logger.warning(f"Solicitud {request_id}: no se detectó rostro en la imagen")
                 return jsonify({
-                    'error': 'No face detected in image',
-                    'is_me': False
+                    'status': 'error',
+                    'message': 'No se detectó ningún rostro en la imagen',
+                    'is_verified': False,
+                    'confidence': 0.0,
+                    'request_id': request_id
                 }), 400
             
             embedding = embeddings_objs[0]['embedding']
-            logger.debug(f"Embedding extraído: dimensión {len(embedding)}")
+            logger.debug(f"Solicitud {request_id}: embedding extraído: dimensión {len(embedding)}")
             
         except Exception as e:
-            logger.error(f"Error extrayendo embedding: {e}")
+            logger.error(f"Solicitud {request_id}: error extrayendo embedding: {e}")
             return jsonify({
-                'error': f'Face extraction failed: {str(e)}'
+                'status': 'error',
+                'message': f'Error procesando rostro: {str(e)}',
+                'request_id': request_id
             }), 400
         
+        # Realizar predicción
         embedding_scaled = model_loader.scaler.transform([embedding])
         prediction = model_loader.model.predict(embedding_scaled)[0]
         probabilities = model_loader.model.predict_proba(embedding_scaled)[0]
         confidence = float(probabilities[prediction])
         
-        logger.debug(f"Predicción: {prediction}, Confianza: {confidence:.3f}")
+        logger.debug(f"Solicitud {request_id}: predicción: {prediction}, confianza: {confidence:.3f}")
         
-        is_me = bool(prediction == 1 and confidence >= THRESHOLD)
+        # Determinar si es la persona
+        is_verified = bool(prediction == 1 and confidence >= THRESHOLD)
         
         elapsed_ms = (time.time() - start_time) * 1000
         
+        # Construir respuesta SIMPLIFICADA
         result = {
-            'is_me': is_me,
-            'score': round(confidence, 4),
+            'status': 'success',
+            'is_verified': is_verified,
+            'confidence': round(confidence, 4),
             'threshold': THRESHOLD,
-            'timing_ms': round(elapsed_ms, 1),
-            'model_version': API_VERSION
+            'processing_time_ms': round(elapsed_ms, 1),
+            'request_id': request_id,
+            'metadata': {
+                'model_version': API_VERSION,
+                'face_detected': True,
+                'timestamp': time.strftime('%Y-%m-%d %H:%M:%S')
+            }
         }
         
-        log_status = "✅ IDENTIFICADO" if is_me else "❌ NO IDENTIFICADO"
+        # Si NO está verificado, agregar mensaje
+        if not is_verified:
+            result['message'] = 'La persona no está verificada en el sistema'
+        
+        log_status = "✅ VERIFICADO" if is_verified else "❌ NO VERIFICADO"
         logger.info(
-            f"{log_status} - Score: {confidence:.3f} - "
+            f"Solicitud {request_id}: {log_status} - "
+            f"Confianza: {confidence:.3f} - "
+            f"Umbral: {THRESHOLD} - "
             f"Tiempo: {elapsed_ms:.1f}ms"
         )
         
         return jsonify(result), 200
         
     except Exception as e:
-        logger.error(f"Error en /verify: {traceback.format_exc()}")
+        logger.error(f"Solicitud {request_id}: error en /verify: {traceback.format_exc()}")
         return jsonify({
-            'error': f'Processing failed: {str(e)}'
+            'status': 'error',
+            'message': f'Error procesando la solicitud: {str(e)}',
+            'request_id': request_id
         }), 500
-
 
 @app.errorhandler(404)
 def not_found(error):
