@@ -27,7 +27,7 @@ COPY . .
 RUN mkdir -p /app/reference_faces /app/logs
 
 # Exponer puerto
-EXPOSE 5000
+EXPOSE 5001
 
 # Variables de entorno
 ENV FLASK_APP=app.py
